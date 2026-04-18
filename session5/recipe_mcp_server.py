@@ -16,6 +16,32 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("Recipe Agent")
 
+COST_ESTIMATES_GBP = {
+    "pasta carbonara": 10.4,
+    "souffle": 12.8,
+    "sushi rolls": 18.5,
+    "pizza margherita": 8.9,
+    "beef stir-fry": 14.3,
+    "chocolate cake": 9.2,
+    "fish and chips": 15.6,
+    "pad thai": 13.4,
+    "french omelette": 2.1,
+    "bread": 2.7,
+}
+
+NUTRITION_PER_SERVING = {
+    "pasta carbonara": {"kcal": 680, "protein_g": 29, "carbs_g": 62, "fat_g": 34},
+    "souffle": {"kcal": 355, "protein_g": 21, "carbs_g": 12, "fat_g": 24},
+    "sushi rolls": {"kcal": 420, "protein_g": 24, "carbs_g": 48, "fat_g": 14},
+    "pizza margherita": {"kcal": 510, "protein_g": 20, "carbs_g": 58, "fat_g": 20},
+    "beef stir-fry": {"kcal": 470, "protein_g": 33, "carbs_g": 21, "fat_g": 25},
+    "chocolate cake": {"kcal": 420, "protein_g": 6, "carbs_g": 52, "fat_g": 22},
+    "fish and chips": {"kcal": 780, "protein_g": 36, "carbs_g": 70, "fat_g": 37},
+    "pad thai": {"kcal": 560, "protein_g": 24, "carbs_g": 63, "fat_g": 21},
+    "french omelette": {"kcal": 290, "protein_g": 19, "carbs_g": 2, "fat_g": 22},
+    "bread": {"kcal": 180, "protein_g": 6, "carbs_g": 35, "fat_g": 2},
+}
+
 # ---------------------------------------------------------------------------
 # Inline Dish Database
 # ---------------------------------------------------------------------------
@@ -790,6 +816,33 @@ DISHES = {
     },
 }
 
+
+def _get_dish_by_name(dish_name: str):
+    key = dish_name.lower().strip()
+    dish = DISHES.get(key)
+    matched_key = key
+    if dish is None:
+        for db_key, db_dish in DISHES.items():
+            if key in db_key or db_key in key:
+                dish = db_dish
+                matched_key = db_key
+                break
+    return dish, matched_key
+
+
+def _with_budget_nutrition(dish_key: str, dish: dict) -> dict:
+    enriched = dict(dish)
+    servings = max(1, int(enriched.get("servings", 1)))
+    total_cost = COST_ESTIMATES_GBP.get(dish_key, round(servings * 2.8, 2))
+    nutrition = NUTRITION_PER_SERVING.get(
+        dish_key,
+        {"kcal": 420, "protein_g": 18, "carbs_g": 45, "fat_g": 18},
+    )
+    enriched["estimated_total_cost_gbp"] = total_cost
+    enriched["estimated_cost_per_serving_gbp"] = round(total_cost / servings, 2)
+    enriched["nutrition_per_serving"] = nutrition
+    return enriched
+
 # ---------------------------------------------------------------------------
 # MCP Tools
 # ---------------------------------------------------------------------------
@@ -804,15 +857,7 @@ def analyse_dish(dish_name: str) -> str:
     Args:
         dish_name: Name of the dish to analyse (e.g. 'pasta carbonara', 'souffle')
     """
-    key = dish_name.lower().strip()
-
-    # Try exact match first, then partial match
-    dish = DISHES.get(key)
-    if dish is None:
-        for db_key, db_dish in DISHES.items():
-            if key in db_key or db_key in key:
-                dish = db_dish
-                break
+    dish, matched_key = _get_dish_by_name(dish_name)
 
     if dish is None:
         available = ", ".join(sorted(DISHES.keys()))
@@ -825,7 +870,69 @@ def analyse_dish(dish_name: str) -> str:
             indent=2,
         )
 
-    return json.dumps(dish, indent=2)
+    return json.dumps(_with_budget_nutrition(matched_key, dish), indent=2)
+
+
+@mcp.tool()
+def evaluate_budget_nutrition(
+    dish_name: str,
+    servings: int = 2,
+    budget_gbp: float = 15.0,
+    target_protein_g: int = 0,
+    target_kcal_max: int = 0,
+) -> str:
+    """
+    Evaluate whether a dish can meet budget and nutrition constraints.
+
+    Args:
+        dish_name: Name of the dish (e.g. 'souffle')
+        servings: Desired number of servings.
+        budget_gbp: Total budget in GBP.
+        target_protein_g: Minimum protein target per serving (0 to skip).
+        target_kcal_max: Maximum kcal target per serving (0 to skip).
+    """
+    dish, matched_key = _get_dish_by_name(dish_name)
+    if dish is None:
+        available = ", ".join(sorted(DISHES.keys()))
+        return json.dumps(
+            {
+                "error": f"Dish '{dish_name}' not found.",
+                "available_dishes": available,
+            },
+            indent=2,
+        )
+
+    enriched = _with_budget_nutrition(matched_key, dish)
+    base_servings = max(1, int(enriched.get("servings", 1)))
+    requested_servings = max(1, int(servings))
+    scale = requested_servings / base_servings
+
+    total_cost = round(enriched["estimated_total_cost_gbp"] * scale, 2)
+    per_serving = enriched["nutrition_per_serving"]
+    budget_ok = total_cost <= float(budget_gbp)
+    protein_ok = True if target_protein_g <= 0 else per_serving["protein_g"] >= target_protein_g
+    kcal_ok = True if target_kcal_max <= 0 else per_serving["kcal"] <= target_kcal_max
+
+    return json.dumps(
+        {
+            "dish": enriched["name"],
+            "requested_servings": requested_servings,
+            "estimated_total_cost_gbp": total_cost,
+            "budget_gbp": float(budget_gbp),
+            "nutrition_per_serving": per_serving,
+            "targets": {
+                "protein_g_min": target_protein_g,
+                "kcal_max": target_kcal_max,
+            },
+            "checks": {
+                "within_budget": budget_ok,
+                "meets_protein_target": protein_ok,
+                "meets_kcal_target": kcal_ok,
+            },
+            "overall_feasible": budget_ok and protein_ok and kcal_ok,
+        },
+        indent=2,
+    )
 
 
 @mcp.tool()

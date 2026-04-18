@@ -21,6 +21,7 @@ import os
 import re
 import json
 import time
+import ast
 import requests
 from dotenv import load_dotenv
 
@@ -210,19 +211,93 @@ def _gemini_chat(messages: list[dict], max_tokens=2048, temperature=0.7) -> str:
             "parts": [{"text": system_text.strip()}]
         }
 
-    resp = requests.post(
-        f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-        json=body,
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    def _request(payload: dict) -> dict:
+        resp = requests.post(
+            f"{GEMINI_URL}?key={GEMINI_API_KEY}",
+            json=payload,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
-    # Extract text from response
+    def _extract_response(data: dict) -> str | None:
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return None
+
+        first = candidates[0]
+        parts = first.get("content", {}).get("parts", [])
+        texts = []
+        tool_calls = []
+
+        for p in parts:
+            if "text" in p and p["text"]:
+                texts.append(p["text"])
+            fc = p.get("functionCall")
+            if fc and fc.get("name"):
+                tool_calls.append(
+                    {
+                        "name": fc.get("name", ""),
+                        "arguments": fc.get("args", {}) or {},
+                    }
+                )
+
+        if texts:
+            return "\n".join(texts).strip()
+
+        if tool_calls:
+            blocks = []
+            for tc in tool_calls:
+                blocks.append(
+                    "<tool_call>\n"
+                    + json.dumps(tc, ensure_ascii=True)
+                    + "\n</tool_call>"
+                )
+            return "\n\n".join(blocks)
+
+        return None
+
+    data = _request(body)
+    extracted = _extract_response(data)
+    if extracted:
+        return extracted
+
+    # Some Gemini responses return finishReason=UNEXPECTED_TOOL_CALL when it tries
+    # native tool-calling semantics. Retry once with explicit text-only guidance.
+    finish_reason = ""
     try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError):
-        return f"[Gemini returned unexpected format: {json.dumps(data)[:200]}]"
+        finish_reason = data.get("candidates", [{}])[0].get("finishReason", "")
+    except Exception:
+        finish_reason = ""
+
+    if finish_reason == "UNEXPECTED_TOOL_CALL":
+        retry_body = dict(body)
+        retry_contents = list(retry_body.get("contents", []))
+        retry_contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Important: Do not use native function calling. "
+                            "Respond either as plain text OR with <tool_call>...</tool_call> "
+                            "JSON blocks only."
+                        )
+                    }
+                ],
+            }
+        )
+        retry_body["contents"] = retry_contents
+        retry_data = _request(retry_body)
+        retry_extracted = _extract_response(retry_data)
+        if retry_extracted:
+            return retry_extracted
+        return (
+            "[Gemini response could not be parsed after UNEXPECTED_TOOL_CALL retry: "
+            f"{json.dumps(retry_data)[:220]}]"
+        )
+
+    return f"[Gemini returned unexpected format: {json.dumps(data)[:220]}]"
 
 
 # ---------------------------------------------------------------------------
@@ -314,11 +389,14 @@ def _parse_tool_calls(text: str) -> list[dict]:
     """
     calls = []
 
-    # Try tagged format first
-    tag_pattern = r"<tool_call>\s*(\{.*?\})\s*</tool_call>"
-    for match in re.findall(tag_pattern, text, re.DOTALL):
+    # Try tagged format first (robust to noisy text inside the block)
+    tag_pattern = r"<tool_call>(.*?)</tool_call>"
+    for block in re.findall(tag_pattern, text, re.DOTALL):
         try:
-            parsed = json.loads(match)
+            json_match = re.search(r"\{[\s\S]*\}", block)
+            if not json_match:
+                continue
+            parsed = json.loads(json_match.group(0))
             calls.append({
                 "name": parsed.get("name", ""),
                 "arguments": parsed.get("arguments", {}),
@@ -326,6 +404,33 @@ def _parse_tool_calls(text: str) -> list[dict]:
         except json.JSONDecodeError:
             continue
 
+    if calls:
+        return calls
+
+    # Fallback: parse pseudo tool-code calls, e.g.
+    # evaluate_macros(protein_g=29, carbs_g=62, fat_g=34)
+    func_pattern = r"([a-zA-Z_]\w*)\s*\((.*?)\)"
+    for fn_name, arg_blob in re.findall(func_pattern, text, re.DOTALL):
+        if fn_name.startswith("print"):
+            continue
+        kwargs = {}
+        parts = [p.strip() for p in arg_blob.split(",") if p.strip()]
+        valid = True
+        for part in parts:
+            if "=" not in part:
+                valid = False
+                break
+            key, value = part.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            try:
+                parsed_value = ast.literal_eval(value)
+            except Exception:
+                # best effort: keep as raw string
+                parsed_value = value.strip("\"'")
+            kwargs[key] = parsed_value
+        if valid and kwargs:
+            calls.append({"name": fn_name, "arguments": kwargs})
     if calls:
         return calls
 
@@ -348,9 +453,8 @@ def _parse_tool_calls(text: str) -> list[dict]:
 def _strip_tool_calls(text: str) -> str:
     """Remove tool call JSON from text to get the content-only response."""
     # Remove tagged blocks
-    cleaned = re.sub(
-        r"<tool_call>\s*\{.*?\}\s*</tool_call>", "", text, flags=re.DOTALL
-    ).strip()
+    cleaned = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<tool_code>[\s\S]*?</tool_code>", "", cleaned, flags=re.DOTALL).strip()
 
     # If what remains is itself a bare JSON tool call, return empty string
     try:
